@@ -81,11 +81,11 @@ type Paxos struct {
 	me         int // index into peers[]
 
 	// Your data here.
-	nr     int // number of paxos peers (including itself)
-	maj    int
-	MaxSeq int
-	MinSeq int
-	ZSeq   int // the highest number ever passed to Done() on the peer
+	nr      int // number of paxos peers (including itself)
+	maj     int
+	MaxSeq  int // the max of seq that peer has seen so far
+	DoneSeq int // the highest number ever passed to Done() on the peer
+	MinSeq  int // the min of all peers' DoneSeq
 
 	// acceptor state
 	proposer   Proposer
@@ -100,16 +100,18 @@ type PrepareArgs struct {
 }
 
 type PrepareReply struct {
-	Pn   int64
-	An   int64
-	AVal interface{}
-	Ok   bool
+	Pn      int64
+	An      int64
+	AVal    interface{}
+	Ok      bool
+	DoneSeq int
 }
 
 type AcceptArgs struct {
-	An   int64
-	Seq  int
-	AVal interface{}
+	An     int64
+	Seq    int
+	AVal   interface{}
+	MinSeq int
 }
 
 type AcceptReply struct {
@@ -194,6 +196,7 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 	PVote := 0
 	an := n
 	aval := v
+	MinSeq := px.DoneSeq
 	for _, reply := range PResponses {
 		if reply.Ok {
 			PVote += 1
@@ -201,11 +204,21 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 				aval = reply.AVal
 				an = reply.An
 			}
+
+			if reply.DoneSeq < MinSeq {
+				MinSeq = reply.DoneSeq
+			}
 		} else {
 			if reply.AVal != nil {
 				px.agreements[seq] = Agreement{n: reply.Pn, v: reply.AVal, fate: Decided}
 			}
 		}
+	}
+
+	DPrintf("S%d: number of peers %d; votes: %d\n", px.me, px.nr, PVote)
+	if PVote == px.nr {
+		DPrintf("S%d: found that MinSeq is %d instead of %d\n", px.me, MinSeq, px.MinSeq)
+		px.MinSeq = MinSeq
 	}
 
 	if PVote >= px.maj {
@@ -217,7 +230,7 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 
 // paxos calls the local acceptor instead of RPC
 func (px *Paxos) accept(n int64, seq int, v interface{}) bool {
-	AReq := AcceptArgs{An: n, AVal: v, Seq: seq}
+	AReq := AcceptArgs{An: n, AVal: v, Seq: seq, MinSeq: px.MinSeq}
 	AResponses := make([]AcceptReply, len(px.peers))
 	var done sync.WaitGroup
 
@@ -227,7 +240,8 @@ func (px *Paxos) accept(n int64, seq int, v interface{}) bool {
 			continue
 		}
 
-		DPrintf("S%d: Sending accept(n: %x, seq: %d, v': %v) to S%d\n", px.me, n, seq, v, i)
+		DPrintf("S%d: Sending accept(n: %x, seq: %d, v': %v) with MinSeq %d to S%d\n",
+			px.me, n, seq, v, i, px.MinSeq)
 		done.Add(1)
 		go func(index int, peer string) {
 			defer done.Done()
@@ -315,6 +329,7 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 			reply.Pn = args.Pn
 			reply.An = px.acceptor.An
 			reply.AVal = px.acceptor.Aval
+			reply.DoneSeq = px.DoneSeq
 			DPrintf("S%d: acceptor %x, prepare_ok(n: %x)\n", px.me, px.acceptor.Pn, args.Pn)
 		}
 	} else {
@@ -326,6 +341,10 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 }
 
 func (px *Paxos) Accept(args *AcceptArgs, reply *AcceptReply) error {
+	// set min for every peer in this group
+	DPrintf("S%d: set MinSeq from %d to %d\n", px.me, px.MinSeq, args.MinSeq)
+	px.MinSeq = args.MinSeq
+
 	if args.An >= px.acceptor.Pn {
 		px.acceptor.Pn = args.An
 		px.acceptor.An = args.An
@@ -398,10 +417,21 @@ func (px *Paxos) Start(seq int, v interface{}) {
 // all instances <= seq.
 //
 // see the comments for Min() for more explanation.
+// applications no longer need the instances <= seq. Why it is less than seq is not the point.
 func (px *Paxos) Done(seq int) {
 	// Your code here.
-	if seq > px.ZSeq {
-		px.ZSeq = seq
+	if seq > px.DoneSeq {
+		DPrintf("S%d: Done from %d to %d\n", px.me, px.DoneSeq, seq)
+		px.DoneSeq = seq
+	}
+
+	// Find instances that are < seq
+	MinSeq := px.Min()
+	DPrintf("S%d: MinSeq %d\n", px.me, MinSeq)
+	for k := range px.agreements {
+		if k <= MinSeq {
+			delete(px.agreements, k)
+		}
 	}
 }
 
@@ -441,8 +471,7 @@ func (px *Paxos) Max() int {
 // instances.
 func (px *Paxos) Min() int {
 	// You code here.
-	px.MinSeq = px.ZSeq + 1
-	return 0
+	return px.MinSeq + 1
 }
 
 // the application wants to know whether this
@@ -497,11 +526,12 @@ func Make(peers []string, me int, rpcs *rpc.Server) *Paxos {
 	// Your initialization code here.
 	agreements := make(map[int]Agreement)
 	px.agreements = agreements
-	px.nr += 1
+	px.nr = len(peers)
 	px.maj = majority(px.nr)
 	peers[me] = "S" + strconv.Itoa(me)
 	px.MaxSeq = -1
-	px.ZSeq = -1
+	px.DoneSeq = -1 // z_i is -1
+	px.MinSeq = -1
 
 	if rpcs != nil {
 		// caller will create socket &c
