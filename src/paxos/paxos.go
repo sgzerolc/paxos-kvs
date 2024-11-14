@@ -210,7 +210,9 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 			}
 		} else {
 			if reply.AVal != nil {
+				px.mu.Lock()
 				px.agreements[seq] = Agreement{n: reply.Pn, v: reply.AVal, fate: Decided}
+				px.mu.Unlock()
 			}
 		}
 	}
@@ -319,7 +321,9 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 		fate, v := px.Status(args.Seq)
 		if fate == Decided {
 			reply.Ok = false
+			px.mu.Lock()
 			reply.Pn = px.agreements[args.Seq].n
+			px.mu.Unlock()
 			reply.AVal = v
 			DPrintf("S%d: acceptor %x, prepare_reject(n: %x, v: %v)\n",
 				px.me, px.acceptor.Pn, args.Pn, v)
@@ -368,7 +372,9 @@ func (px *Paxos) Decide(args *DecideArgs, reply *DecideReply) error {
 		px.MaxSeq = args.Seq
 	}
 
+	px.mu.Lock()
 	px.agreements[args.Seq] = Agreement{n: args.Dn, v: args.DVal, fate: Decided}
+	px.mu.Unlock()
 	DPrintf("S%d: decided[%d](n: %x, v: %v)\n", px.me, args.Seq, args.Dn, args.DVal)
 	return nil
 }
@@ -390,8 +396,10 @@ func (px *Paxos) Start(seq int, v interface{}) {
 	// generate a proposal number n which is unique and higher than any n seen so far
 	fate, _ := px.Status(seq)
 	if fate == Decided {
+		px.mu.Lock()
 		DPrintf("S%d: instance seq: %d v: %v already decided at n' %v\n",
 			px.me, seq, v, px.agreements[seq].n)
+		px.mu.Unlock()
 		return
 	}
 
@@ -428,11 +436,13 @@ func (px *Paxos) Done(seq int) {
 	// Find instances that are < seq
 	MinSeq := px.Min()
 	DPrintf("S%d: MinSeq %d\n", px.me, MinSeq)
+	px.mu.Lock()
 	for k := range px.agreements {
 		if k <= MinSeq {
 			delete(px.agreements, k)
 		}
 	}
+	px.mu.Unlock()
 }
 
 // the application wants to know the
@@ -481,9 +491,11 @@ func (px *Paxos) Min() int {
 // it should not contact other Paxos peers.
 func (px *Paxos) Status(seq int) (Fate, interface{}) {
 	// Your code here.
+	px.mu.Lock()
 	fate, v := px.agreements[seq].fate, px.agreements[seq].v
 	DPrintf("S%d: Checking status of instance %d state %x\n",
 		px.me, seq, px.agreements[seq].fate)
+	px.mu.Unlock()
 	return fate, v
 }
 
