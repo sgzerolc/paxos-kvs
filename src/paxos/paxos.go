@@ -34,10 +34,17 @@ import (
 	"time"
 )
 
-var debug = false
+var DDebug = false
+var ForgetDebug = false
 
 func DPrintf(format string, a ...interface{}) {
-	if debug {
+	if DDebug {
+		fmt.Printf(format, a...)
+	}
+}
+
+func FPrintf(format string, a ...interface{}) {
+	if ForgetDebug {
 		fmt.Printf(format, a...)
 	}
 }
@@ -83,8 +90,8 @@ type Paxos struct {
 	// Your data here.
 	nr      int // number of paxos peers (including itself)
 	maj     int
-	MaxSeq  int // the max of seq that peer has seen so far
-	DoneSeq int // the highest number ever passed to Done() on the peer
+	MaxSeq  int // the highest number of seq that peer has seen so far
+	DoneSeq int // the highest number of seq that Done() has seen on the peer
 	MinSeq  int // the min of all peers' DoneSeq
 
 	// acceptor state
@@ -197,6 +204,7 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 	an := n
 	aval := v
 	MinSeq := px.DoneSeq
+	FPrintf("[S%d] %v: MinSeq is %d\n", px.me, n, MinSeq)
 	for _, reply := range PResponses {
 		if reply.Ok {
 			PVote += 1
@@ -206,6 +214,7 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 			}
 
 			if reply.DoneSeq < MinSeq {
+				FPrintf("S%d: MinSeq %d -> %d\n", px.me, MinSeq, reply.DoneSeq)
 				MinSeq = reply.DoneSeq
 			}
 		} else {
@@ -217,17 +226,20 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 		}
 	}
 
-	DPrintf("S%d: number of peers %d; votes: %d\n", px.me, px.nr, PVote)
-	if PVote == px.nr {
-		DPrintf("S%d: found that MinSeq is %d instead of %d\n", px.me, MinSeq, px.MinSeq)
+	FPrintf("S%d: number of peers %d; votes: %d\n", px.me, px.nr, PVote)
+	// Only when all peers of the group replied, the MinSeq is updated. Return 0 to indicate Min
+	// request is completed.
+	if PVote == px.nr && n == 0 {
+		FPrintf("S%d: found that MinSeq is %d instead of %d\n", px.me, MinSeq, px.MinSeq)
 		px.MinSeq = MinSeq
+		return 0, nil
 	}
 
 	if PVote >= px.maj {
 		return an, aval
 	}
 
-	return 0, nil
+	return n, nil
 }
 
 // paxos calls the local acceptor instead of RPC
@@ -316,15 +328,24 @@ func (px *Paxos) decide(n int64, seq int, v interface{}) {
 
 // server operations (acceptor)
 func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
+	if args.Pn == 0 {
+		FPrintf("[S%d] reply DoneSeq %v\n", px.me, px.DoneSeq)
+		reply.DoneSeq = px.DoneSeq
+		reply.Ok = true
+		return nil
+	}
+
 	if args.Pn > px.acceptor.Pn {
 		// if a value has been decided, it will reject any prepare request.
 		fate, v := px.Status(args.Seq)
 		if fate == Decided {
 			reply.Ok = false
+			reply.AVal = v
+
 			px.mu.Lock()
 			reply.Pn = px.agreements[args.Seq].n
 			px.mu.Unlock()
-			reply.AVal = v
+
 			DPrintf("S%d: acceptor %x, prepare_reject(n: %x, v: %v)\n",
 				px.me, px.acceptor.Pn, args.Pn, v)
 		} else {
@@ -333,7 +354,7 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 			reply.Pn = args.Pn
 			reply.An = px.acceptor.An
 			reply.AVal = px.acceptor.Aval
-			reply.DoneSeq = px.DoneSeq
+
 			DPrintf("S%d: acceptor %x, prepare_ok(n: %x)\n", px.me, px.acceptor.Pn, args.Pn)
 		}
 	} else {
@@ -346,8 +367,14 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 
 func (px *Paxos) Accept(args *AcceptArgs, reply *AcceptReply) error {
 	// set min for every peer in this group
-	DPrintf("S%d: set MinSeq from %d to %d\n", px.me, px.MinSeq, args.MinSeq)
-	px.MinSeq = args.MinSeq
+	if args.An == 0 {
+		DPrintf("S%d: set MinSeq %d -> %d\n", px.me, px.MinSeq, args.MinSeq)
+		px.MinSeq = args.MinSeq
+		FPrintf("[S%d] forgetting < %d\n", px.me, px.MinSeq+1)
+		px.forget(args.MinSeq + 1)
+		reply.Ok = true
+		return nil
+	}
 
 	if args.An >= px.acceptor.Pn {
 		px.acceptor.Pn = args.An
@@ -395,7 +422,9 @@ func (px *Paxos) Start(seq int, v interface{}) {
 	// Your code here.
 	// generate a proposal number n which is unique and higher than any n seen so far
 	fate, _ := px.Status(seq)
-	if fate == Decided {
+	// If an instance is already decided, fail any proposal with that instance. The Forgotten state
+	// is decided but the value is no longer kept.
+	if fate == Decided || fate == Forgotten {
 		px.mu.Lock()
 		DPrintf("S%d: instance seq: %d v: %v already decided at n' %v\n",
 			px.me, seq, v, px.agreements[seq].n)
@@ -421,6 +450,23 @@ func (px *Paxos) Start(seq int, v interface{}) {
 	}
 }
 
+// Forgetting is setting the value to nil and changing the state to forgotten. It is not about
+// deleting the whole instance.
+func (px *Paxos) forget(MinSeq int) {
+	px.mu.Lock()
+	for k := range px.agreements {
+		if k <= MinSeq {
+			n := px.agreements[k].n
+			px.agreements[k] = Agreement{n: n, v: nil, fate: Forgotten}
+		}
+
+		if k == 0 {
+			FPrintf("S%d: state %v\n", px.me, px.agreements[k].fate)
+		}
+	}
+	px.mu.Unlock()
+}
+
 // the application on this machine is done with
 // all instances <= seq.
 //
@@ -429,20 +475,13 @@ func (px *Paxos) Start(seq int, v interface{}) {
 func (px *Paxos) Done(seq int) {
 	// Your code here.
 	if seq > px.DoneSeq {
-		DPrintf("S%d: Done from %d to %d\n", px.me, px.DoneSeq, seq)
 		px.DoneSeq = seq
 	}
 
 	// Find instances that are < seq
 	MinSeq := px.Min()
-	DPrintf("S%d: MinSeq %d\n", px.me, MinSeq)
-	px.mu.Lock()
-	for k := range px.agreements {
-		if k <= MinSeq {
-			delete(px.agreements, k)
-		}
-	}
-	px.mu.Unlock()
+	FPrintf("S%d deleting: < %d\n", px.me, MinSeq)
+	px.forget(MinSeq)
 }
 
 // the application wants to know the
@@ -480,7 +519,15 @@ func (px *Paxos) Max() int {
 // missed -- the other peers therefore cannot forget these
 // instances.
 func (px *Paxos) Min() int {
-	// You code here.
+	// To find the minimal of all peers' DoneSeq, use prepare path to find the value of MinSeq and
+	// accept path to propagate the value to all peers.
+	// When the proposal number n is 0, the request is to find the MinSeq of the group. N in normal
+	// cases of agreement is always greater than 0.
+	if pn, _ := px.prepare(0, 0, nil); pn == 0 {
+		// The acceptors can set the MinSeq or not. If it's not set, wait for the next round.
+		px.accept(0, 0, nil)
+	}
+
 	return px.MinSeq + 1
 }
 
@@ -493,7 +540,7 @@ func (px *Paxos) Status(seq int) (Fate, interface{}) {
 	// Your code here.
 	px.mu.Lock()
 	fate, v := px.agreements[seq].fate, px.agreements[seq].v
-	DPrintf("S%d: Checking status of instance %d state %x\n",
+	FPrintf("S%d: Checking status of instance %d state %x\n",
 		px.me, seq, px.agreements[seq].fate)
 	px.mu.Unlock()
 	return fate, v
