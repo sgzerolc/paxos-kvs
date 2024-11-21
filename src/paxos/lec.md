@@ -42,14 +42,45 @@ i.e. a point that agreement has reached or a server has executed the op
 
 After a majority has the same (v_a, n_a). Neither v_a nor n_a is sufficient.
 
-Thinking:
+Thinking (discussing with Claude):
 1. why does the proposer need to pick v_a with highest n_a?
+
+The proposer needs to pick an accepted value which is associated with the highest proposal
+number that acceptors have seen. It represents the most recent accepted value.
+
 2. why does prepare handler check that n > n_p?
+
+It picks a proposal number that is higher than current highest prepare seen. The proposer
+should not send a proposal that is older than previous ones.
+
 3. why does accept handler check n >= n_p?
+
+The acceptor promises not to accept any proposal with number less than n_p.
+
 4. why does accept handler update n_p = n?
+
+The accept handler updates n_a because it's accepting a value. The real question is why n_p is
+updated too. If n_p < n, then n_p < n_a. The proposal with n_p will be rejected by the
+acceptor.
+
 5. what if proposer S2 chooses n < S1's n?
+
+It will be rejected by any acceptor that has seen S1's proposal.
+
 6. what if an acceptor crashes after receiving accept?
+
+Assume that an acceptor receiving accept means that states were updated but it didn't send
+accept_ok, then the proposer will retry with a new proposal number and get rejected since the
+acceptor is dead.
+
+One acceptor crash will not affect the the system as long as the majority of the paxos peers
+is alive. Since the paxos lab is not persistent, the peer will lost its states. It will get
+updated when it is alive.
+
 7. what if an acceptor reboots after sending prepare_ok?
+
+The next accept will be rejected because the acceptor forgets the previous prepare which updates
+n_p.
 
 Paxos gets stuck:
 - not a majority that can communicate
