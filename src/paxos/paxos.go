@@ -61,6 +61,8 @@ const (
 	Forgotten      // decided but forgotten.
 )
 
+const ReqTimeout = 500 * time.Millisecond
+
 type Agreement struct {
 	n    int64 // proposal number that is unique
 	v    interface{}
@@ -189,6 +191,7 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 		done.Add(1)
 		go func(index int, peer string) {
 			defer done.Done()
+
 			ret := call(peer, "Paxos.Prepare", &PReq, &PResponses[index])
 			if ret == false {
 				DPrintf("S%d: Sending prepare(n: %x, seq: %d) to peers[%d] failed\n",
@@ -358,6 +361,9 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 			DPrintf("S%d: acceptor %x, prepare_ok(n: %x)\n", px.me, px.acceptor.Pn, args.Pn)
 		}
 	} else {
+		// Any proposal number that is less than highest prepare seen will be rejected. Return this
+		// value so that the proposer can update its Pn.
+		reply.Pn = px.acceptor.Pn
 		reply.Ok = false
 		DPrintf("S%d: acceptor %x, prepare_reject(n: %x)\n", px.me, px.acceptor.Pn, args.Pn)
 	}
@@ -419,34 +425,46 @@ func getEpoch(i int, counter int64) int64 {
 // is reached.
 // seq is the instance number to be agreed on. It is not the proposal number
 func (px *Paxos) Start(seq int, v interface{}) {
-	// Your code here.
-	// generate a proposal number n which is unique and higher than any n seen so far
-	fate, _ := px.Status(seq)
-	// If an instance is already decided, fail any proposal with that instance. The Forgotten state
-	// is decided but the value is no longer kept.
-	if fate == Decided || fate == Forgotten {
-		px.mu.Lock()
-		DPrintf("S%d: instance seq: %d v: %v already decided at n' %v\n",
-			px.me, seq, v, px.agreements[seq].n)
-		px.mu.Unlock()
-		return
-	}
+	stop := make(chan int)
+	go func(s chan int) {
+		for {
+			// generate a proposal number n which is unique and higher than any n seen so far
+			fate, _ := px.Status(seq)
+			// If an instance is already decided, fail any proposal with that instance. The Forgotten state
+			// is decided but the value is no longer kept.
+			if fate == Decided || fate == Forgotten {
+				px.mu.Lock()
+				DPrintf("S%d: instance seq: %d v: %v already decided at n' %v\n",
+					px.me, seq, v, px.agreements[seq].n)
+				px.mu.Unlock()
+				s <- 1
+				break
+			}
 
-	n := getEpoch(px.me, px.proposer.counter)
-	px.proposer.Pn = n
-	px.proposer.counter += 1
+			n := getEpoch(px.me, px.proposer.counter)
+			px.proposer.Pn = n
+			px.proposer.counter += 1
 
-	DPrintf("S%d: Starting agreement n: %x on instance %d with value %v\n",
-		px.me, n, seq, v)
-	if pn, pval := px.prepare(n, seq, v); pval != nil {
-		accept_ok := px.accept(pn, seq, pval)
-		if accept_ok {
-			px.decide(pn, seq, pval)
-		} else {
-			DPrintf("S%d: accept(n: %x, seq: %d, v: %v) failed\n", px.me, pn, seq, pval)
+			DPrintf("S%d: Starting agreement n: %x on instance %d with value %v\n",
+				px.me, n, seq, v)
+			if pn, pval := px.prepare(n, seq, v); pval != nil {
+				accept_ok := px.accept(pn, seq, pval)
+				if accept_ok {
+					px.decide(pn, seq, pval)
+				} else {
+					DPrintf("S%d: accept(n: %x, seq: %d, v: %v) failed\n", px.me, pn, seq, pval)
+				}
+			} else {
+				DPrintf("S%d: prepare(n: %x) failed\n", px.me, seq)
+			}
 		}
-	} else {
-		DPrintf("S%d: prepare(n: %x) failed\n", px.me, seq)
+	}(stop)
+
+	select {
+	case <-stop:
+		DPrintf("S%d: agreed seq %d\n", px.me, seq)
+	case <-time.After(ReqTimeout):
+		DPrintf("S%d: agreement on seq %d timed out\n", px.me, seq)
 	}
 }
 
