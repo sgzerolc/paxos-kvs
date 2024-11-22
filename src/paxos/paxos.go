@@ -27,7 +27,6 @@ import (
 	"net"
 	"net/rpc"
 	"os"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -605,7 +604,9 @@ func Make(peers []string, me int, rpcs *rpc.Server) *Paxos {
 	px.agreements = agreements
 	px.nr = len(peers)
 	px.maj = majority(px.nr)
-	peers[me] = "S" + strconv.Itoa(me)
+	// The name of the peer is defined by the test framework which contains the socket paths it
+	// expects to use for communication.
+	//	peers[me] = "S" + strconv.Itoa(me)
 	px.MaxSeq = -1
 	px.DoneSeq = -1 // z_i is -1
 	px.MinSeq = -1
