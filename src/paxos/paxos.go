@@ -103,12 +103,13 @@ type Paxos struct {
 	DoneSeq int // the highest number of seq that Done() has seen on the peer
 	MinSeq  int // the min of all peers' DoneSeq
 
-	lives map[int]bool // the list of peers that are alive for this peer
+	decisions map[int]bool // the list of decision has been made
+	lives     map[int]bool // the list of peers that are alive for this peer
+	propagate bool         // propagate the information to all peers
 
 	// acceptor state
 	proposer   Proposer
 	acceptor   Acceptor
-	decisions  []int             // the list of decision has been made
 	agreements map[int]Agreement // a sequence of agreed-on values (seq, agreement)
 }
 
@@ -116,23 +117,27 @@ type Paxos struct {
 type PrepareArgs struct {
 	Pn  int64
 	Seq int
+
+	// propagating decisions
+	// use map for fast lookup
+	Decisions map[int]bool
 }
 
 type PrepareReply struct {
-	Pn      int64
-	An      int64
-	AVal    interface{}
-	Ok      bool
-	DoneSeq int
-}
+	Pn   int64
+	An   int64
+	AVal interface{}
+	Ok   bool
 
-type PropagateArgs struct {
-	N         int64
-	Decisions []int
-}
+	// Heartbeats
+	Is_alive bool
+	Id       int // the index of the peer that replied
 
-type PropagateReply struct {
+	// propagating decisions
 	Decisions map[int]bool
+
+	// Min()
+	DoneSeq int
 }
 
 type AcceptArgs struct {
@@ -154,14 +159,6 @@ type DecideArgs struct {
 }
 
 type DecideReply struct {
-}
-
-type HeartbeatArgs struct {
-}
-
-type HeartbeatReply struct {
-	Is_alive bool
-	Id       int // the index of the peer that replied
 }
 
 // call() sends an RPC to the rpcname handler on server srv
@@ -204,11 +201,14 @@ func majority(n int) int {
 
 // client operations (proposer)
 func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
-	PReq := PrepareArgs{Pn: n, Seq: seq}
+	PDecisions := px.decisions // make a copy
+	PReq := PrepareArgs{Pn: n, Seq: seq, Decisions: PDecisions}
 	PResponses := make([]PrepareReply, len(px.peers))
 	var done sync.WaitGroup
 
 	// send prepare(n) to all servers including itself
+	// It hides heartbeats during the process to get all the peers that are alive
+	// in the view of this peer
 	for i, p := range px.peers {
 		if p == "" {
 			continue
@@ -236,6 +236,18 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 	MinSeq := px.DoneSeq
 	FPrintf("[S%d] %v: MinSeq is %d\n", px.me, n, MinSeq)
 	for _, reply := range PResponses {
+		// Network partitions are deteceted if a peer becomes alive
+		px.mu.Lock()
+		if reply.Is_alive && px.lives[reply.Id] == false {
+			PPrintf("S%d: peer %d is alive\n", px.me, reply.Id)
+			px.lives[reply.Id] = true
+			px.propagate = true
+			// It should only pick one peer to propage the information instead of all?
+		} else {
+			px.lives[reply.Id] = false
+		}
+		px.mu.Unlock()
+
 		if reply.Ok {
 			PVote += 1
 			if reply.An > an {
@@ -254,6 +266,17 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 				px.mu.Unlock()
 			}
 		}
+
+		if px.propagate {
+			px.mu.Lock()
+			for d := range PDecisions {
+				if _, ok := reply.Decisions[d]; !ok {
+					// The decisions have been made on this peer but not on the other peers
+					go px.decide(n, d, px.agreements[d].v)
+				}
+			}
+			px.mu.Unlock()
+		}
 	}
 
 	FPrintf("S%d: number of peers %d; votes: %d\n", px.me, px.nr, PVote)
@@ -270,44 +293,6 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 	}
 
 	return n, nil
-}
-
-func (px *Paxos) propagate() {
-	var done sync.WaitGroup
-
-	px.mu.Lock()
-	n := getEpoch(px.me, px.proposer.counter)
-	px.proposer.Pn = n
-	px.proposer.counter += 1
-	px.mu.Unlock()
-
-	PPReq := PropagateArgs{N: n, Decisions: px.decisions}
-	PPResponses := make([]PropagateReply, len(px.peers))
-
-	for i, p := range px.peers {
-		if p == "" {
-			continue
-		}
-
-		done.Add(1)
-		go func(index int, peer string) {
-			defer done.Done()
-
-			ret := call(peer, "Paxos.Propagate", &PPReq, &PPResponses[index])
-			if ret == false {
-				DPrintf("S%d: Sending propagate(n: %x) to peers[%d] failed\n",
-					px.me, n, index)
-			}
-		}(i, p)
-	}
-
-	done.Wait()
-
-	for _, reply := range PPResponses {
-		for seq := range reply.Decisions {
-			go px.decide(n, seq, px.agreements[seq].v)
-		}
-	}
 }
 
 // paxos calls the local acceptor instead of RPC
@@ -394,43 +379,24 @@ func (px *Paxos) decide(n int64, seq int, v interface{}) {
 	done.Wait()
 }
 
-// sends messages to all peers to get all the peers that are alive in the view of this peer
-func (px *Paxos) heartbeat() {
-	HbReq := HeartbeatArgs{}
-	HbResponses := make([]HeartbeatReply, len(px.peers))
-	var done sync.WaitGroup
-
-	for i, p := range px.peers {
-		// skip itself
-		if p == "" || i == px.me {
-			continue
-		}
-
-		done.Add(1)
-		go func(index int, peer string) {
-			defer done.Done()
-
-			call(peer, "Paxos.Heartbeat", &HbReq, &HbResponses[index])
-		}(i, p)
-	}
-
-	done.Wait()
-
-	for _, reply := range HbResponses {
-		// Network partitions are deteceted if a peer becomes alive
-		if reply.Is_alive && px.lives[reply.Id] == false {
-			PPrintf("S%d: peer %d is alive\n", px.me, reply.Id)
-			px.lives[reply.Id] = true
-			// It should only pick one peer to propage the information instead of all?
-			go px.propagate()
-		} else {
-			px.lives[reply.Id] = false
-		}
-	}
-}
-
 // server operations (acceptor)
 func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
+	reply.Is_alive = true
+	reply.Id = px.me
+
+	if reply.Decisions == nil {
+		reply.Decisions = make(map[int]bool)
+	}
+
+	px.mu.Lock()
+	reply.Decisions = px.decisions
+	for d := range px.decisions {
+		if _, ok := args.Decisions[d]; !ok {
+			go px.decide(args.Pn, d, px.agreements[d].v)
+		}
+	}
+	px.mu.Unlock()
+
 	if args.Pn == 0 {
 		FPrintf("[S%d] reply DoneSeq %v\n", px.me, px.DoneSeq)
 		reply.DoneSeq = px.DoneSeq
@@ -468,22 +434,6 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 		DPrintf("S%d: acceptor %x, prepare_reject(n: %x)\n", px.me, px.acceptor.Pn, args.Pn)
 	}
 
-	return nil
-}
-
-func (px *Paxos) Propagate(args *PropagateArgs, reply *PropagateReply) error {
-	if reply.Decisions == nil {
-		reply.Decisions = make(map[int]bool)
-	}
-
-	px.mu.Lock()
-	for _, seq := range args.Decisions {
-		fate := px.agreements[seq].fate
-		if !(fate == Decided || fate == Forgotten) {
-			reply.Decisions[seq] = true
-		}
-	}
-	px.mu.Unlock()
 	return nil
 }
 
@@ -525,16 +475,10 @@ func (px *Paxos) Decide(args *DecideArgs, reply *DecideReply) error {
 	fate := px.agreements[args.Seq].fate
 	if !(fate == Decided || fate == Forgotten) {
 		px.agreements[args.Seq] = Agreement{n: args.Dn, v: args.DVal, fate: Decided}
-		px.decisions = append(px.decisions, args.Seq)
+		px.decisions[args.Seq] = true
 		PPrintf("S%d: decided[%d](n: %x, v: %v)\n", px.me, args.Seq, args.Dn, args.DVal)
 	}
 	px.mu.Unlock()
-	return nil
-}
-
-func (px *Paxos) Heartbeat(args *HeartbeatArgs, reply *HeartbeatReply) error {
-	reply.Is_alive = true
-	reply.Id = px.me
 	return nil
 }
 
@@ -732,6 +676,8 @@ func Make(peers []string, me int, rpcs *rpc.Server) *Paxos {
 	px.agreements = agreements
 	lives := make(map[int]bool)
 	px.lives = lives
+	decisions := make(map[int]bool)
+	px.decisions = decisions
 	px.nr = len(peers)
 	px.maj = majority(px.nr)
 	// The name of the peer is defined by the test framework which contains the socket paths it
@@ -791,17 +737,6 @@ func Make(peers []string, me int, rpcs *rpc.Server) *Paxos {
 			}
 		}()
 	}
-
-	// heartbeat to find the peers that are alive
-	go func() {
-		for {
-			if px.isdead() {
-				break
-			}
-			px.heartbeat()
-			time.Sleep(HeartbeatPeriod)
-		}
-	}()
 
 	return px
 }
