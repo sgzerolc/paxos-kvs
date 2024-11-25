@@ -35,6 +35,7 @@ import (
 
 var DDebug = false
 var ForgetDebug = false
+var PDebug = false
 
 func DPrintf(format string, a ...interface{}) {
 	if DDebug {
@@ -44,6 +45,12 @@ func DPrintf(format string, a ...interface{}) {
 
 func FPrintf(format string, a ...interface{}) {
 	if ForgetDebug {
+		fmt.Printf(format, a...)
+	}
+}
+
+func PPrintf(format string, a ...interface{}) {
+	if PDebug {
 		fmt.Printf(format, a...)
 	}
 }
@@ -61,6 +68,7 @@ const (
 )
 
 const ReqTimeout = 500 * time.Millisecond
+const HeartbeatPeriod = 3 * time.Second
 
 type Agreement struct {
 	n    int64 // proposal number that is unique
@@ -95,9 +103,12 @@ type Paxos struct {
 	DoneSeq int // the highest number of seq that Done() has seen on the peer
 	MinSeq  int // the min of all peers' DoneSeq
 
+	lives map[int]bool // the list of peers that are alive for this peer
+
 	// acceptor state
 	proposer   Proposer
 	acceptor   Acceptor
+	decisions  []int             // the list of decision has been made
 	agreements map[int]Agreement // a sequence of agreed-on values (seq, agreement)
 }
 
@@ -113,6 +124,15 @@ type PrepareReply struct {
 	AVal    interface{}
 	Ok      bool
 	DoneSeq int
+}
+
+type PropagateArgs struct {
+	N         int64
+	Decisions []int
+}
+
+type PropagateReply struct {
+	Decisions map[int]bool
 }
 
 type AcceptArgs struct {
@@ -134,6 +154,14 @@ type DecideArgs struct {
 }
 
 type DecideReply struct {
+}
+
+type HeartbeatArgs struct {
+}
+
+type HeartbeatReply struct {
+	Is_alive bool
+	Id       int // the index of the peer that replied
 }
 
 // call() sends an RPC to the rpcname handler on server srv
@@ -244,6 +272,44 @@ func (px *Paxos) prepare(n int64, seq int, v interface{}) (int64, interface{}) {
 	return n, nil
 }
 
+func (px *Paxos) propagate() {
+	var done sync.WaitGroup
+
+	px.mu.Lock()
+	n := getEpoch(px.me, px.proposer.counter)
+	px.proposer.Pn = n
+	px.proposer.counter += 1
+	px.mu.Unlock()
+
+	PPReq := PropagateArgs{N: n, Decisions: px.decisions}
+	PPResponses := make([]PropagateReply, len(px.peers))
+
+	for i, p := range px.peers {
+		if p == "" {
+			continue
+		}
+
+		done.Add(1)
+		go func(index int, peer string) {
+			defer done.Done()
+
+			ret := call(peer, "Paxos.Propagate", &PPReq, &PPResponses[index])
+			if ret == false {
+				DPrintf("S%d: Sending propagate(n: %x) to peers[%d] failed\n",
+					px.me, n, index)
+			}
+		}(i, p)
+	}
+
+	done.Wait()
+
+	for _, reply := range PPResponses {
+		for seq := range reply.Decisions {
+			go px.decide(n, seq, px.agreements[seq].v)
+		}
+	}
+}
+
 // paxos calls the local acceptor instead of RPC
 func (px *Paxos) accept(n int64, seq int, v interface{}) bool {
 	AReq := AcceptArgs{An: n, AVal: v, Seq: seq, MinSeq: px.MinSeq}
@@ -328,6 +394,41 @@ func (px *Paxos) decide(n int64, seq int, v interface{}) {
 	done.Wait()
 }
 
+// sends messages to all peers to get all the peers that are alive in the view of this peer
+func (px *Paxos) heartbeat() {
+	HbReq := HeartbeatArgs{}
+	HbResponses := make([]HeartbeatReply, len(px.peers))
+	var done sync.WaitGroup
+
+	for i, p := range px.peers {
+		// skip itself
+		if p == "" || i == px.me {
+			continue
+		}
+
+		done.Add(1)
+		go func(index int, peer string) {
+			defer done.Done()
+
+			call(peer, "Paxos.Heartbeat", &HbReq, &HbResponses[index])
+		}(i, p)
+	}
+
+	done.Wait()
+
+	for _, reply := range HbResponses {
+		// Network partitions are deteceted if a peer becomes alive
+		if reply.Is_alive && px.lives[reply.Id] == false {
+			PPrintf("S%d: peer %d is alive\n", px.me, reply.Id)
+			px.lives[reply.Id] = true
+			// It should only pick one peer to propage the information instead of all?
+			go px.propagate()
+		} else {
+			px.lives[reply.Id] = false
+		}
+	}
+}
+
 // server operations (acceptor)
 func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 	if args.Pn == 0 {
@@ -338,9 +439,9 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 	}
 
 	if args.Pn > px.acceptor.Pn {
-		// if a value has been decided, it will reject any prepare request.
+		// if a value has been decided or rejected, it will reject any prepare request.
 		fate, v := px.Status(args.Seq)
-		if fate == Decided {
+		if fate == Decided || fate == Forgotten {
 			reply.Ok = false
 			reply.AVal = v
 
@@ -367,6 +468,22 @@ func (px *Paxos) Prepare(args *PrepareArgs, reply *PrepareReply) error {
 		DPrintf("S%d: acceptor %x, prepare_reject(n: %x)\n", px.me, px.acceptor.Pn, args.Pn)
 	}
 
+	return nil
+}
+
+func (px *Paxos) Propagate(args *PropagateArgs, reply *PropagateReply) error {
+	if reply.Decisions == nil {
+		reply.Decisions = make(map[int]bool)
+	}
+
+	px.mu.Lock()
+	for _, seq := range args.Decisions {
+		fate := px.agreements[seq].fate
+		if !(fate == Decided || fate == Forgotten) {
+			reply.Decisions[seq] = true
+		}
+	}
+	px.mu.Unlock()
 	return nil
 }
 
@@ -405,9 +522,19 @@ func (px *Paxos) Decide(args *DecideArgs, reply *DecideReply) error {
 	}
 
 	px.mu.Lock()
-	px.agreements[args.Seq] = Agreement{n: args.Dn, v: args.DVal, fate: Decided}
+	fate := px.agreements[args.Seq].fate
+	if !(fate == Decided || fate == Forgotten) {
+		px.agreements[args.Seq] = Agreement{n: args.Dn, v: args.DVal, fate: Decided}
+		px.decisions = append(px.decisions, args.Seq)
+		PPrintf("S%d: decided[%d](n: %x, v: %v)\n", px.me, args.Seq, args.Dn, args.DVal)
+	}
 	px.mu.Unlock()
-	DPrintf("S%d: decided[%d](n: %x, v: %v)\n", px.me, args.Seq, args.Dn, args.DVal)
+	return nil
+}
+
+func (px *Paxos) Heartbeat(args *HeartbeatArgs, reply *HeartbeatReply) error {
+	reply.Is_alive = true
+	reply.Id = px.me
 	return nil
 }
 
@@ -424,9 +551,13 @@ func getEpoch(i int, counter int64) int64 {
 // is reached.
 // seq is the instance number to be agreed on. It is not the proposal number
 func (px *Paxos) Start(seq int, v interface{}) {
-	stop := make(chan int)
-	go func(s chan int) {
+	go func() {
 		for {
+			// stop when it is timed out or the px peer is dead?
+			if px.isdead() {
+				break
+			}
+
 			// generate a proposal number n which is unique and higher than any n seen so far
 			fate, _ := px.Status(seq)
 			// If an instance is already decided, fail any proposal with that instance. The Forgotten state
@@ -436,13 +567,15 @@ func (px *Paxos) Start(seq int, v interface{}) {
 				DPrintf("S%d: instance seq: %d v: %v already decided at n' %v\n",
 					px.me, seq, v, px.agreements[seq].n)
 				px.mu.Unlock()
-				s <- 1
 				break
 			}
 
+			px.mu.Lock()
 			n := getEpoch(px.me, px.proposer.counter)
 			px.proposer.Pn = n
 			px.proposer.counter += 1
+			px.agreements[seq] = Agreement{n: n, v: v, fate: Pending}
+			px.mu.Unlock()
 
 			DPrintf("S%d: Starting agreement n: %x on instance %d with value %v\n",
 				px.me, n, seq, v)
@@ -456,15 +589,10 @@ func (px *Paxos) Start(seq int, v interface{}) {
 			} else {
 				DPrintf("S%d: prepare(n: %x) failed\n", px.me, seq)
 			}
-		}
-	}(stop)
 
-	select {
-	case <-stop:
-		DPrintf("S%d: agreed seq %d\n", px.me, seq)
-	case <-time.After(ReqTimeout):
-		DPrintf("S%d: agreement on seq %d timed out\n", px.me, seq)
-	}
+			time.Sleep(ReqTimeout)
+		}
+	}()
 }
 
 // Forgetting is setting the value to nil and changing the state to forgotten. It is not about
@@ -602,6 +730,8 @@ func Make(peers []string, me int, rpcs *rpc.Server) *Paxos {
 	// Your initialization code here.
 	agreements := make(map[int]Agreement)
 	px.agreements = agreements
+	lives := make(map[int]bool)
+	px.lives = lives
 	px.nr = len(peers)
 	px.maj = majority(px.nr)
 	// The name of the peer is defined by the test framework which contains the socket paths it
@@ -661,6 +791,17 @@ func Make(peers []string, me int, rpcs *rpc.Server) *Paxos {
 			}
 		}()
 	}
+
+	// heartbeat to find the peers that are alive
+	go func() {
+		for {
+			if px.isdead() {
+				break
+			}
+			px.heartbeat()
+			time.Sleep(HeartbeatPeriod)
+		}
+	}()
 
 	return px
 }
